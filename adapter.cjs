@@ -1,7 +1,7 @@
 'use strict'
 const { TronWeb } = require('tronweb')
 const { Interface, AbiCoder } = require('ethers')
-const { unsigned, parseAmount } = require('../account-common/amounts.cjs')
+const { unsigned, parseAmount, formatAmount } = require('../account-common/amounts.cjs')
 const { keyFor } = require('../account-common/keys.cjs')
 const ABI = new Interface(['function decimals() view returns(uint8)', 'function symbol() view returns(string)', 'function name() view returns(string)', 'function balanceOf(address) view returns(uint256)'])
 function tronAdapter(config, transport) {
@@ -132,16 +132,42 @@ function tronAdapter(config, transport) {
     const signed = await web.trx.sign(plan.unsigned, key.privateKey)
     return { serialized: signed, txid: plan.unsigned.txID }
   }
-  async function receipt(txid) {
+  async function receipt(txid, finalizedHeight) {
     const data = await read('/wallet/gettransactioninfobyid', { value: txid })
     if (!data.id) return 'unknown'
     if (data.id !== txid || !Number.isSafeInteger(data.blockNumber)) throw Error('Invalid Tron receipt')
-    const tip = await read('/walletsolidity/getblock', { detail: false })
-    if (!Number.isSafeInteger(tip.block_header?.raw_data?.number)) throw Error('Tron finalized height unavailable')
-    if (tip.block_header.raw_data.number < data.blockNumber) return 'submitted'
-    return data.result === 'FAILED' || (data.receipt?.result && data.receipt.result !== 'SUCCESS') ? 'failed' : 'confirmed'
+    finalizedHeight ??= (await head()).height
+    if (finalizedHeight < data.blockNumber) return 'submitted'
+    return { status: data.result === 'FAILED' || (data.receipt?.result && data.receipt.result !== 'SUCCESS') ? 'failed' : 'confirmed',
+      blockHeight: data.blockNumber, actualFee: formatAmount(unsigned(data.fee ?? 0, { bits: 64 }), config.decimals) }
+  }
+  async function recentNativeTransfers(owner, tip, known = new Set()) {
+    const rows = []
+    for (let height = Math.max(1, tip.height - 2); height <= tip.height; height++) {
+      try {
+        const block = await read('/walletsolidity/getblock', { id_or_num: String(height), detail: true })
+        const header = block.block_header?.raw_data
+        if (header?.number !== height || !Number.isSafeInteger(header.timestamp) || !Array.isArray(block.transactions)) continue
+        const results = await Promise.allSettled(block.transactions.flatMap(tx => {
+          const contract = tx.raw_data?.contract
+          const value = contract?.[0]?.parameter?.value
+          if (contract?.length !== 1 || contract[0].type !== 'TransferContract' || !/^[a-f0-9]{64}$/i.test(tx.txID)
+            || known.has(tx.txID.toLowerCase()) || !value) return []
+          const from = normalize(value.owner_address), to = normalize(value.to_address)
+          if (owner !== from && owner !== to) return []
+          return [{ txid: tx.txID, from, to, amount: formatAmount(unsigned(value.amount, { bits: 64 }), config.decimals) }]
+        }).slice(0, 12).map(async tx => {
+          const result = await receipt(tx.txid, tip.height)
+          const type = owner === tx.from ? 'outgoing' : 'incoming'
+          if (result.blockHeight !== height || (type === 'incoming' && result.status !== 'confirmed')) return null
+          return { ...tx, ...result, type, at: header.timestamp }
+        }))
+        for (const result of results) if (result.status === 'fulfilled' && result.value) rows.push(result.value)
+      } catch { /* Missing recent blocks leave the existing history intact. */ }
+    }
+    return rows
   }
   return { normalize: value => /^trc10:[1-9]\d{0,15}$/.test(value) ? value : normalize(value), validate: TronWeb.isAddress,
-    head, token, discover, prepare, sign, receipt, balance: async owner => unsigned((await account(owner)).balance ?? 0, { bits: 64 }).toString() }
+    head, token, discover, prepare, sign, receipt, recentNativeTransfers, balance: async owner => unsigned((await account(owner)).balance ?? 0, { bits: 64 }).toString() }
 }
 module.exports = { tronAdapter }
